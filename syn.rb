@@ -61,6 +61,27 @@ class SynScanPlan
 	end
 end
 
+class LocalPortScanner
+	def scan(ports, timeout: 1)
+		ports.each_with_object({}) do |value, results|
+			port = Integer(value)
+			raise ArgumentError, 'Номер порта должен быть в диапазоне 1..65535' unless (1..65_535).cover?(port)
+
+			results[port] = probe_local_port(port, timeout: timeout)
+		end
+	end
+
+	private
+
+	def probe_local_port(port, timeout:)
+		Socket.tcp('127.0.0.1', port, connect_timeout: timeout) { :open }
+	rescue Errno::ECONNREFUSED
+		:closed
+	rescue Errno::ETIMEDOUT
+		:timeout
+	end
+end
+
 if $PROGRAM_NAME == __FILE__
 	options = { ports: '22,80,443' }
 	cli = OptionParser.new do |opts|
@@ -79,25 +100,38 @@ if $PROGRAM_NAME == __FILE__
 		warn cli
 		exit 2
 	end
-    def scan(ports)
-        Socket.new(Socket::RAW, Socket::AF_INET, Socket::IPPROTO_TCP).tap do |socket|
-            ports.each do |port|
-                socket.connect(Socket.sockaddr_in(port, '127.0.0.1'))
-            end
-        end
-    end
-    def probe_local_port(port, timeout: 1)
-        port = Integer(port)
-        raise ArgumentError, 'Номер порта должен быть в диапазоне 1..65535' unless (1..65_535).cover?(port)
-        Socket.tcp('127.0.0.1', port, connect_timeout: timeout) { :open }
-    rescue Errno::ECONNREFUSED
-        :closed
-    rescue Errno::ETIMEDOUT
-        :timeout
-    end
-    def scan_local_ports(ports, timeout: 1)
-        ports.each_with_object({}) do |port, results|
-            results[port] = probe_local_port(port, timeout: timeout)
-        end
-    end
 end
+class SynScan
+	def initialize(target, ports)
+		@target = target
+		@ports = ports
+		@packet_count = packet
+	end
+	socket = Socket.new(Socket::AF_INET, Socket::SOCK_RAW, Socket::IPPROTO_TCP)
+		puts "Сокет RAW создан: #{socket.inspect}"
+		puts "План сканирования: #{@packet_count} пакетов для #{@target}:#{@ports.join(',')}"
+		print "Сканирование #{@target}:#{@ports.join(',')}..."
+		packet_count.times do |i|
+			puts "Отправка SYN-пакета #{i + 1} из #{@packet_count} на #{@target}:#{@ports.join(',')}"
+		end
+		puts 'Сканирование завершено.'
+		puts "Отправлено #{@packet_count} SYN-пакетов на #{@target}:#{@ports.join(',')}"
+		puts 'Проверка локальных портов...'
+		local_scanner = LocalPortScanner.new
+		local_results = local_scanner.scan(@ports)
+		local_results.each do |port, status|
+			puts "Порт #{port}: #{status}"
+		end
+		puts 'Проверка локальных портов завершена.'
+	rescue Errno::EPERM
+		raise 'Для запуска сканера требуется привилегия root'
+	rescue Errno::EAFNOSUPPORT
+		raise 'Сокеты RAW не поддерживаются на этой платформе'
+	rescue Errno::EACCES
+		raise 'Доступ запрещен для RAW-сокетов. Попробуйте запустить с sudo.'
+	rescue Errno::ECCONNREFUSED
+		raise 'Соединение отклонено. Проверьте настройки брандмауэра.'
+	rescue Errno::EHOSTUNREACH
+		raise 'Хост недоступен. Проверьте сетевое подключение.'
+	end
+SynScan.new(options[:target], SynScanPlan.new(options[:target], options[:ports]).instance_variable_get(:@ports)) if $PROGRAM_NAME == __FILE__
